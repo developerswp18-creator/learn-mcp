@@ -1,4 +1,8 @@
-import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
+import {
+  McpServer,
+  ResourceTemplate,
+  createMcpHandler,
+} from "@modelcontextprotocol/server";
 import { z } from "zod";
 
 interface Env {
@@ -31,6 +35,34 @@ async function writeIndex(kv: KVNamespace, ids: string[]): Promise<void> {
   await kv.put(INDEX_KEY, JSON.stringify(ids));
 }
 
+async function getAllNotes(kv: KVNamespace): Promise<SalesNote[]> {
+  const ids = await readIndex(kv);
+  const notes: SalesNote[] = [];
+  for (const id of ids) {
+    const raw = await kv.get(`note:${id}`);
+    if (!raw) continue;
+    try {
+      notes.push(JSON.parse(raw) as SalesNote);
+    } catch {
+      // Skip malformed entry
+    }
+  }
+  return notes;
+}
+
+function formatNoteText(note: SalesNote): string {
+  return [
+    `Note ID: ${note.id}`,
+    `Account: ${note.account}`,
+    `Priority: ${note.priority}`,
+    `Created At: ${note.createdAt}`,
+    `Summary: ${note.summary}`,
+    note.followUp ? `Follow-up: ${note.followUp}` : null,
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
 function makeNoteId(account: string): string {
   const slug = account
     .toLowerCase()
@@ -41,12 +73,103 @@ function makeNoteId(account: string): string {
   return `${slug || "note"}-${shortRand}`;
 }
 
-function createStockroomNotesServer(env: Env): McpServer {
+function createStockroomStep03Server(env: Env): McpServer {
   const server = new McpServer({
-    name: "stockroom-notes-step-02",
-    version: "0.2.0",
+    name: "stockroom-notes-step-03",
+    version: "0.3.0",
   });
 
+  // 1. RESOURCE TEMPLATE: Expose every saved note as note://{id}
+  server.registerResource(
+    "account-note",
+    new ResourceTemplate("note://{id}", {
+      list: async () => {
+        if (!env.NOTES) return { resources: [] };
+        const notes = await getAllNotes(env.NOTES);
+        return {
+          resources: notes.map((note) => ({
+            uri: `note://${note.id}`,
+            name: `${note.account} (${note.id})`,
+            title: `${note.account} — ${note.priority.toUpperCase()}`,
+            description: note.summary.slice(0, 120),
+            mimeType: "text/plain",
+          })),
+        };
+      },
+    }),
+    {
+      title: "Stockroom Account Note",
+      description:
+        "Read-only sales account note stored in Workers KV, attachable by URI (note://{id}).",
+      mimeType: "text/plain",
+    },
+    async (uri, { id }) => {
+      const noteId = Array.isArray(id) ? id[0] : id;
+      if (!env.NOTES) {
+        throw new Error("NOTES KV binding is missing.");
+      }
+      const raw = await env.NOTES.get(`note:${noteId}`);
+      if (!raw) {
+        throw new Error(`Note "${noteId}" not found.`);
+      }
+      const note = JSON.parse(raw) as SalesNote;
+      return {
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: "text/plain",
+            text: formatNoteText(note),
+          },
+        ],
+      };
+    }
+  );
+
+  // 2. PROMPT: Manager template to summarize notes (optionally filtered by priority/tag)
+  server.registerPrompt(
+    "summarize_notes",
+    {
+      title: "Summarize Stockroom Notes",
+      description:
+        "Prepare a clear weekly summary of sales account notes, follow-ups, and high-priority items.",
+      argsSchema: {
+        tag: z
+          .string()
+          .trim()
+          .optional()
+          .describe(
+            "Optional priority or keyword filter (e.g. 'high', 'normal', 'low', or an account name)"
+          ),
+      },
+    },
+    ({ tag }) => {
+      const filterInstruction = tag
+        ? `Focus specifically on notes matching "${tag}" (check priority level or account/summary text).`
+        : "Include all saved account notes across distributors and retailers.";
+
+      return {
+        messages: [
+          {
+            role: "user",
+            content: {
+              type: "text",
+              text: [
+                "You are assisting a Stockroom sales manager.",
+                filterInstruction,
+                "First call `list_notes` (or read attached `note://` resources if provided) to gather the latest saved notes.",
+                "Then provide a concise executive summary grouped by:",
+                "1. Urgent / High-Priority Accounts",
+                "2. Pending Follow-Ups & Deadlines",
+                "3. General Account Updates",
+              ].join("\n"),
+            },
+          },
+        ],
+      };
+    }
+  );
+
+  // 3. TOOLS: Keep Step 02 notes tools + notify clients when resource list changes
   server.registerTool(
     "list_notes",
     {
@@ -81,24 +204,12 @@ function createStockroomNotesServer(env: Env): McpServer {
         };
       }
 
-      const ids = await readIndex(env.NOTES);
-      const notes: SalesNote[] = [];
-
-      for (const id of ids) {
-        const raw = await env.NOTES.get(`note:${id}`);
-        if (!raw) continue;
-        try {
-          const note = JSON.parse(raw) as SalesNote;
-          if (
-            !accountFilter ||
-            note.account.toLowerCase().includes(accountFilter.toLowerCase())
-          ) {
-            notes.push(note);
-          }
-        } catch {
-          // Skip malformed entry
-        }
-      }
+      const allNotes = await getAllNotes(env.NOTES);
+      const notes = accountFilter
+        ? allNotes.filter((n) =>
+            n.account.toLowerCase().includes(accountFilter.toLowerCase())
+          )
+        : allNotes;
 
       const summary =
         notes.length === 0
@@ -245,6 +356,9 @@ function createStockroomNotesServer(env: Env): McpServer {
         await writeIndex(env.NOTES, ids);
       }
 
+      // Notify connected clients that the resource list changed
+      server.sendResourceListChanged();
+
       return {
         content: [
           {
@@ -310,6 +424,9 @@ function createStockroomNotesServer(env: Env): McpServer {
         ids.filter((item) => item !== id)
       );
 
+      // Notify connected clients that the resource list changed
+      server.sendResourceListChanged();
+
       return {
         content: [
           {
@@ -327,7 +444,7 @@ function createStockroomNotesServer(env: Env): McpServer {
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    const handler = createMcpHandler(() => createStockroomNotesServer(env));
+    const handler = createMcpHandler(() => createStockroomStep03Server(env));
     return handler.fetch(request);
   },
 };
